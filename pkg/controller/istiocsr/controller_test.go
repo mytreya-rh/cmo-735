@@ -247,7 +247,12 @@ func TestReconcile(t *testing.T) {
 			wantErr: ``,
 		},
 		{
-			name: "reconciliation istiocsr resource does not exist",
+			// Genuine deletion: IstioCSR was deleted after its finalizer was removed.
+			// The controller should skip reconciliation with no error and no requeue.
+			// Note: a cache-lag NotFound (race between main-cache event and custom-cache
+			// sync) is eliminated by BuildCustomClient using DisableFor for IstioCSR,
+			// which ensures Gets always go to the API server directly.
+			name: "reconciliation skips when istiocsr resource is genuinely deleted",
 			preReq: func(r *Reconciler, m *fakes.FakeCtrlClient) {
 				m.GetCalls(func(ctx context.Context, ns types.NamespacedName, obj client.Object) error {
 					switch obj.(type) {
@@ -412,6 +417,82 @@ func TestReconcile(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestReconcile_NoCacheRaceOnCreation is a regression test for the split-cache
+// race condition where the main manager cache triggers a reconcile event before
+// the custom cache (backed by BuildCustomClient) has processed the IstioCSR ADD
+// event. The fix uses client.CacheOptions.DisableFor for IstioCSR so that Gets
+// always go directly to the API server — eliminating the window where the cache
+// returns NotFound for a newly-created IstioCSR.
+//
+// At the unit level, the fake client represents the API-server view (always
+// returns the object), so this test verifies that a newly-created IstioCSR
+// (empty status, no annotation) drives reconciliation all the way to completion:
+// the mock's StatusUpdate and UpdateWithRetry must be called. If the controller
+// regresses to silently dropping the event (returning early on NotFound), neither
+// would be called.
+func TestReconcile_NoCacheRaceOnCreation(t *testing.T) {
+	t.Setenv("RELATED_IMAGE_CERT_MANAGER_ISTIOCSR", "registry.redhat.io/cert-manager/cert-manager-istio-csr-rhel9:latest")
+
+	r := testReconciler(t)
+	mock := &fakes.FakeCtrlClient{}
+
+	// Simulate a newly-created IstioCSR: empty status, no annotations.
+	// The fake client represents the API-server view (always returns the object).
+	// Before the fix, a cache-backed Get could return NotFound here and silently
+	// drop the reconcile; after the fix, IstioCSR Gets bypass the cache entirely.
+	mock.GetCalls(func(ctx context.Context, ns types.NamespacedName, obj client.Object) error {
+		switch o := obj.(type) {
+		case *v1alpha1.IstioCSR:
+			istiocsr := testIstioCSR() // empty status, no annotations
+			istiocsr.DeepCopyInto(o)
+		case *appsv1.Deployment:
+			deployment := testDeployment()
+			deployment.DeepCopyInto(o)
+		}
+		return nil
+	})
+	mock.ExistsCalls(func(ctx context.Context, ns types.NamespacedName, obj client.Object) (bool, error) {
+		switch o := obj.(type) {
+		case *appsv1.Deployment:
+			deployment := testDeployment()
+			deployment.DeepCopyInto(o)
+		}
+		return true, nil
+	})
+	mock.CreateCalls(func(ctx context.Context, obj client.Object, option ...client.CreateOption) error {
+		switch o := obj.(type) {
+		case *rbacv1.ClusterRoleBinding:
+			roleBinding := testClusterRoleBinding()
+			roleBinding.DeepCopyInto(o)
+		}
+		return nil
+	})
+
+	r.ctrlClient = mock
+	istiocsr := testIstioCSR()
+	result, err := r.Reconcile(context.Background(),
+		ctrl.Request{
+			NamespacedName: types.NamespacedName{Name: istiocsr.GetName(), Namespace: istiocsr.GetNamespace()},
+		},
+	)
+	if err != nil {
+		t.Errorf("Reconcile() unexpected error: %v", err)
+	}
+	if !result.IsZero() {
+		t.Errorf("Reconcile() unexpected requeue: %v", result)
+	}
+
+	// If the reconcile was silently dropped (NotFound path), StatusUpdate and
+	// UpdateWithRetry would never be called. Verify they were called to confirm
+	// the IstioCSR creation was fully processed.
+	if mock.StatusUpdateCallCount() == 0 {
+		t.Errorf("Reconcile() StatusUpdate not called — reconcile of newly-created IstioCSR was silently dropped")
+	}
+	if mock.UpdateWithRetryCallCount() == 0 {
+		t.Errorf("Reconcile() UpdateWithRetry not called — processed annotation was not added after successful reconcile")
 	}
 }
 
