@@ -111,9 +111,6 @@ func BuildCustomClient(mgr ctrl.Manager) (client.Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err = customCache.GetInformer(context.Background(), &v1alpha1.IstioCSR{}); err != nil {
-		return nil, err
-	}
 	if _, err = customCache.GetInformer(context.Background(), &certmanagerv1.Certificate{}); err != nil {
 		return nil, err
 	}
@@ -162,6 +159,13 @@ func BuildCustomClient(mgr ctrl.Manager) (client.Client, error) {
 		Mapper:     mgr.GetRESTMapper(),
 		Cache: &client.CacheOptions{
 			Reader: customCache,
+			// IstioCSR is always read directly from the API server to avoid a
+			// split-cache race: the main manager cache triggers reconcile events
+			// while this custom cache syncs independently in the Others runnable
+			// group (no WaitForCacheSync gate). Without DisableFor, a reconcile
+			// triggered before the custom cache processes an IstioCSR ADD event
+			// returns NotFound and silently drops the reconcile with no retry.
+			DisableFor: []client.Object{&v1alpha1.IstioCSR{}},
 		},
 	})
 	if err != nil {
